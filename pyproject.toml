@@ -1,0 +1,5 @@
+[project]
+name = "code-query"
+version = "0.1.0"
+description = "CLI tool to ask natural language questions about a codebase using OpenAI"
+requires-python = ">=3.13"
