@@ -1,4 +1,4 @@
-# Code Query
+# Code Intelligence Platform
 
 This project implements a Python command-line interface (CLI) to answer questions about a local codebase using the OpenAI API. It processes a codebase directory and a user question to provide in-depth analysis about the codebase. This solution uses a Retrieval-Augmented Generation (RAG) pipeline to scan Python files, generate embeddings, retrieve relevant chunks, and query an LLM for answers.
 
