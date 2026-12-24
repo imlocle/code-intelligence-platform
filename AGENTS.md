@@ -1,7 +1,7 @@
 # Code Intelligence Platform
 
-- Keep Click argument parsing and orchestration in `main.py`. Put file scanning and index persistence in repositories, indexing and retrieval in services, and provider calls in `src/clients/`.
-- Keep model and indexing settings in `src/config/settings.py`. Preserve the index format and its directory matching when changing resume behavior.
-- Use synthetic code and mock the provider in tests. Keep keys, indexed source contents, local state, and generated embeddings out of Git. Obtain authorization before sending repository code to an external provider.
-- Run `make test` after installing dependencies. Keep startup or test failures documented in the [development guide](docs/development.md) and use targeted tests for behavior changes.
-- Update [README.md](README.md) and the Makefile help when arguments or setup commands change. Obtain explicit authorization before committing or pushing.
+- Keep Click arguments and orchestration in `main.py`. Keep scanning and persistence in repositories, indexing and retrieval in services, and provider calls in `src/clients/`.
+- Load application settings at runtime. Resolve credentials only for active provider roles. Keep help and the offline demo usable without a provider.
+- Keep remote transfer disclosure and opt-in ahead of requests. Use synthetic source and mocked transports in tests. Never include credentials, business source, local model endpoints, or generated indexes in the repository.
+- Preserve project ownership checks and versioned index recovery behavior. Use the [development guide](docs/development.md#index-compatibility-and-recovery) when changing index compatibility.
+- Run `make check` and `make demo`. Update [README.md](README.md), [SECURITY.md](SECURITY.md), and Makefile help when their documented behavior changes. Obtain explicit authorization before committing or pushing.
