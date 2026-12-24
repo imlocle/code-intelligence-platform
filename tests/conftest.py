@@ -1,23 +1,28 @@
+import os
+import socket
+
 import pytest
+
+from src.config.settings import Settings
 
 
 @pytest.fixture(autouse=True)
-def mock_settings(monkeypatch):
-    """Automatically patch settings for all tests to avoid real env/config dependencies."""
+def isolate_settings_and_network(monkeypatch, tmp_path):
+    """Use a clean working directory and reject any real socket connection."""
+    monkeypatch.chdir(tmp_path)
+    for field in Settings.model_fields:
+        for key in os.environ:
+            if key.lower() == field.lower():
+                monkeypatch.delenv(key)
 
-    class DummySettings:
-        index_file = "test_index.json"
-        max_chunk_size = 50
+    def deny_network(*args, **kwargs):
+        pytest.fail("Tests must use mocked provider responses.")
 
-    import src.config
-
-    monkeypatch.setattr(src.config.settings, "settings", DummySettings)
-    yield
+    monkeypatch.setattr(socket.socket, "connect", deny_network)
+    monkeypatch.setattr(socket.socket, "connect_ex", deny_network)
+    monkeypatch.setattr(socket, "getaddrinfo", deny_network)
 
 
 @pytest.fixture
 def mock_openai_client(mocker):
-    """Provide a fake OpenAIClient with a mockable embed method."""
-    mock_client = mocker.Mock()
-    mock_client.embed = mocker.Mock(return_value=[0.1, 0.2, 0.3])
-    return mock_client
+    return mocker.Mock(embed=mocker.Mock(return_value=[0.1, 0.2, 0.3]))

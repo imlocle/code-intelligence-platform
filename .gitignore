@@ -215,3 +215,10 @@ Desktop.ini
 # Generated indexes and progress files can contain local source or paths
 .code_index.json
 .code_index_state.json
+.code_index*.json
+.code_index*.json.lock
+..code_index*.json.*.tmp
+.env.*
+!.env.example
+*.pem
+*.key

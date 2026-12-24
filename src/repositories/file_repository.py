@@ -1,119 +1,152 @@
-import json
+import fnmatch
+import io
+import sys
+import tokenize
+from collections.abc import Iterator
 from pathlib import Path
-from typing import List, Dict, Any, Set
-from tqdm import tqdm
-from src.config.settings import settings
-from src.utils.helper import read_file_safe, chunk_text, parse_fastapi_routes
+
+from pathspec import GitIgnoreSpec
+
+from src.models import Chunk
+from src.repositories.python_chunks import python_chunks
+
+_SKIP_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "env",
+    ".tox",
+    ".nox",
+    "__pycache__",
+    "__pypackages__",
+    "site-packages",
+    "node_modules",
+    "build",
+    "dist",
+    "target",
+    "htmlcov",
+    "wheels",
+    "secrets",
+    "credentials",
+    "embeddings",
+}
+_SENSITIVE = (
+    ".env*",
+    "*secret*.py",
+    "*credential*.py",
+    "*password*.py",
+    "private_key*.py",
+    "local_settings.py",
+    "*.generated.py",
+    "*_pb2.py",
+    "*_pb2_grpc.py",
+    ".code_index*",
+    "id_rsa*",
+    "id_ed25519*",
+)
 
 
 class FileRepository:
-    """Handles reading codebase files and producing text chunks with routes.
+    def __init__(
+        self,
+        max_chunk_size: int = 500,
+        skip_dirs: list[str] | None = None,
+        exclude_patterns: list[str] | None = None,
+        max_file_bytes: int = 1_048_576,
+    ):
+        self.max_chunk_size = max_chunk_size
+        self.skip_dirs = _SKIP_DIRS | {name.lower() for name in skip_dirs or []}
+        self.exclusions = GitIgnoreSpec.from_lines(exclude_patterns or [])
+        self.max_file_bytes = max_file_bytes
 
-    Scans Python files in a directory, splits their contents into chunks,
-    and parses FastAPI routes for embedding by IndexService.
-    """
+    def list_python_files(self, directory: str | Path) -> Iterator[Path]:
+        root = Path(directory).resolve()
+        if not root.is_dir():
+            raise FileNotFoundError(f"Project directory does not exist: {root}")
 
-    def __init__(self, max_chunk_size: int = None, skip_dirs: List[str] = None):
-        self.max_chunk_size = max_chunk_size or settings.max_chunk_size
-        self.skip_dirs: Set[str] = set(skip_dirs or settings.skip_dirs)
-        self.state = self._load_state()
-
-    def _load_state(self) -> Dict[str, Any]:
-        """Load previous indexing state if it exists."""
-        state_path = Path(settings.state_file)
-        if state_path.exists():
-            try:
-                with open(state_path, "r") as f:
-                    return json.load(f)
-            except Exception:
-                return {}
-        return {}
-
-    def _save_state(self, directory: str, processed_files: List[str]):
-        """Save current indexing progress to disk."""
-        state = {
-            "directory": str(Path(directory).resolve()),
-            "processed_files": processed_files,
-        }
-        with open(settings.state_file, "w") as f:
-            json.dump(state, f, indent=2)
-
-    def _clear_state(self):
-        """Delete state file after finishing indexing."""
-        state_path = Path(settings.state_file)
-        if state_path.exists():
-            state_path.unlink()
-
-    def _should_skip(self, file_path: Path) -> bool:
-        """Check if a file is inside a skipped directory."""
-        parts = set(file_path.parts)
-        return (
-            not file_path.is_file()
-            or not file_path.suffix == ".py"
-            or bool(parts & self.skip_dirs)
-        )
-
-    def get_code_chunks(
-        self, directory: str, resume: bool = True
-    ) -> List[Dict[str, Any]]:
-        """Walk through the codebase, read .py files, chunk contents, and parse routes."""
-        try:
-            dir_path = Path(directory).resolve()
-            if not dir_path.is_dir():
-                raise FileNotFoundError(f"Error: Directory: Not Found: {directory}")
-
-            processed_files = []
-            if resume and self.state.get("directory") == str(dir_path):
-                processed_files = self.state.get("processed_files", [])
-                if processed_files:
-                    print(
-                        f"Resuming indexing from last session. {len(processed_files)} files already processed."
-                    )
-            else:
-                print("Starting fresh indexing session.")
-                self._clear_state()
-
-            chunks = []
-            python_files = [
-                p for p in dir_path.rglob("*.py") if not self._should_skip(p)
-            ]
-
-            for file in tqdm(python_files, desc="Processing Files"):
-                if str(file) in processed_files:
-                    print(f"Skipping: {file}")
-                    continue
+        def visit(
+            parent: Path, specs: tuple[tuple[Path, GitIgnoreSpec], ...]
+        ) -> Iterator[Path]:
+            ignore_file = parent / ".gitignore"
+            if not ignore_file.is_symlink() and ignore_file.is_file():
                 try:
-                    content = read_file_safe(str(file))
-                    if content:
-                        # Add raw text
-                        for chunk in chunk_text(content, self.max_chunk_size):
-                            chunks.append(
-                                {
-                                    "file": str(file),
-                                    "content": chunk,
-                                    "type": "raw",
-                                }
-                            )
-                        # Add parsed FastAPI routes
-                        routes = parse_fastapi_routes(str(file))
-                        for route in routes:
-                            chunks.append(
-                                {
-                                    "file": route["file"],
-                                    "content": f"Route: {route['method']} {route['route_path']}\nFunction: {route['function']}\nCode:\n{route['code']}",
-                                    "type": "route",
-                                }
-                            )
-
-                    processed_files.append(str(file))
-                    self._save_state(directory, processed_files)
-
-                except Exception as e:
-                    print(f"Error: File: {file}: {e}")
+                    with ignore_file.open(encoding="utf-8") as source:
+                        text = source.read(1_048_577)
+                    if len(text) > 1_048_576:
+                        raise ValueError("ignore file is too large")
+                    specs = (
+                        *specs,
+                        (parent, GitIgnoreSpec.from_lines(text.splitlines())),
+                    )
+                except (OSError, UnicodeError, ValueError):
+                    raise ValueError(
+                        f"Cannot read ignore rules in {ascii(ignore_file.relative_to(root).as_posix())}."
+                    ) from None
+            for path in sorted(parent.iterdir()):
+                if path.is_symlink():
                     continue
+                name = path.name.lower()
+                if any(fnmatch.fnmatchcase(name, pattern) for pattern in _SENSITIVE):
+                    continue
+                is_dir = path.is_dir()
+                if is_dir and (
+                    name in self.skip_dirs or (path / "pyvenv.cfg").is_file()
+                ):
+                    continue
+                if not is_dir and (path.suffix != ".py" or not path.is_file()):
+                    continue
+                suffix = "/" if is_dir else ""
+                if self.exclusions.match_file(
+                    path.relative_to(root).as_posix() + suffix
+                ):
+                    continue
+                for base, spec in reversed(specs):
+                    ignored = spec.check_file(
+                        path.relative_to(base).as_posix() + suffix
+                    ).include
+                    if ignored is not None:
+                        break
+                else:
+                    ignored = False
+                if ignored:
+                    continue
+                if is_dir:
+                    yield from visit(path, specs)
+                else:
+                    yield path
 
-            self._clear_state()
-            print("Indexing complete. State cleared.")
-            return chunks
-        except Exception as e:
-            raise Exception(f"Error: Codebase: {e}")
+        yield from visit(root, ())
+
+    def _read(self, file: Path, relative: str) -> str | None:
+        try:
+            # Check file type again before reading. The scanner never resolves child symlinks.
+            if file.is_symlink() or not file.is_file():
+                return None
+            with file.open("rb") as source:
+                data = source.read(self.max_file_bytes + 1)
+            if len(data) > self.max_file_bytes:
+                raise ValueError("file exceeds MAX_FILE_BYTES")
+            encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+            text = data.decode(encoding)
+            if "\0" in text:
+                raise ValueError("binary data")
+            return text.replace("\r\n", "\n").replace("\r", "\n")
+        except (OSError, SyntaxError, ValueError, LookupError) as error:
+            # Avoid printing source bytes or a codec error containing their contents.
+            reason = (
+                str(error)
+                if type(error) is ValueError
+                else "unreadable file or unsupported source encoding"
+            )
+            print(f"Warning: skipped {ascii(relative)} ({reason}).", file=sys.stderr)
+            return None
+
+    def get_code_chunks(self, directory: str | Path) -> Iterator[Chunk]:
+        root = Path(directory).resolve()
+        for file in self.list_python_files(root):
+            relative = file.relative_to(root).as_posix()
+            text = self._read(file, relative)
+            if text:
+                yield from python_chunks(text, relative, self.max_chunk_size)

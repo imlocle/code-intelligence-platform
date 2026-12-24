@@ -1,52 +1,64 @@
-from typing import List, Dict, Any
-from tqdm import tqdm
-from src.clients.openai_client import OpenAIClient
+from pathlib import Path
+
+from src.clients.protocols import Embedder, ProviderError
+from src.models import EmbeddingIdentity, IndexedChunk, IndexSnapshot
 from src.repositories.file_repository import FileRepository
 from src.repositories.index_repository import IndexRepository
-from src.config.settings import settings
+from src.utils.vectors import VectorError, unit_vector
 
 
 class IndexService:
-    """Builds or loads an index of code chunks with embeddings."""
+    def __init__(
+        self, embedder: Embedder, file_repo: FileRepository, index_repo: IndexRepository
+    ):
+        self.embedder = embedder
+        self.file_repo = file_repo
+        self.index_repo = index_repo
 
-    def __init__(self, openai_client: OpenAIClient, index_file: str = None):
-        self.openai_client = openai_client
-        self.file_repo = FileRepository()
-        self.index_repo = IndexRepository(index_file or settings.index_file)
+    def build_index(
+        self,
+        directory: str | Path,
+        embedding: EmbeddingIdentity,
+        *,
+        resume: bool = False,
+        rebuild: bool = False,
+    ) -> IndexSnapshot:
+        root = Path(directory).resolve()
+        with self.index_repo.locked():
+            previous = self.index_repo.load(root, embedding, rebuild=rebuild)
+            reusable = previous if resume and not rebuild else None
+            embeddings = (
+                {entry.content: entry.embedding for entry in reusable.index}
+                if reusable
+                else {}
+            )
+            dimensions = reusable.dimensions if reusable else None
+            entries = []
+            for chunk in self.file_repo.get_code_chunks(root):
+                vector = embeddings.get(chunk.content)
+                if vector is None:
+                    try:
+                        vector = self.embedder.embed(chunk.content)
+                        unit_vector(vector, dimensions)
+                    except VectorError as error:
+                        hint = (
+                            " Run with --rebuild if the server's embedding model changed."
+                            if reusable
+                            else ""
+                        )
+                        raise ProviderError(
+                            f"Invalid embedding for {ascii(chunk.citation)}: {error}{hint}"
+                        ) from None
+                    dimensions = len(vector)
+                    embeddings[chunk.content] = vector
+                entries.append(IndexedChunk(**chunk.model_dump(), embedding=vector))
 
-    def build_index(self, directory: str, resume: bool = False) -> List[Dict[str, Any]]:
-        """Build or resume an index of codebase chunks with embeddings."""
-        try:
-            existing_index = self.index_repo.load(directory=directory) if resume else []
-            indexed_files = {item["file"] for item in existing_index}
-
-            chunks = self.file_repo.get_code_chunks(directory)
-            new_chunks = []
-
-            for chunk in tqdm(chunks, desc="Embedding Code Chunks"):
-                if resume and chunk["file"] in indexed_files:
-                    # Skip already indexed files
-                    continue
-                try:
-                    embedding = self.openai_client.embed(chunk["content"])
-                    new_chunks.append(
-                        {
-                            "file": chunk["file"],
-                            "content": chunk["content"],
-                            "embedding": embedding,
-                            "type": chunk.get("type", "raw"),
-                        }
-                    )
-                except Exception as e:
-                    print(f"Error: Embedding Chunk: {chunk['file']}: {e}")
-                    continue
-
-            final_index = existing_index + new_chunks
-
-            # Save the updated index if new chunks were processed
-            if new_chunks or not existing_index:
-                self.index_repo.save(index=final_index, directory=directory)
-
-            return final_index
-        except Exception as e:
-            raise Exception(f"Error: Build Index: Failed: {e}")
+            snapshot = IndexSnapshot(
+                directory=str(root),
+                embedding=embedding,
+                dimensions=dimensions if entries else None,
+                index=entries,
+            )
+            if not resume or snapshot != previous:
+                self.index_repo.save(snapshot)
+            return snapshot

@@ -1,63 +1,69 @@
-import numpy as np
-from typing import List, Dict, Any
-from src.clients.openai_client import OpenAIClient
-from src.config.settings import settings
+import math
+
+from src.clients.protocols import Embedder, ProviderError
+from src.models import IndexedChunk, IndexSnapshot
+from src.utils.terms import terms
+from src.utils.vectors import VectorError, unit_vector
+
+_ROUTE_WORDS = {"route", "routes", "api", "endpoint", "endpoints"}
 
 
 class RetrievalService:
-    """Handles semantic search: retrieving top code chunks for a query."""
-
-    def __init__(self, openai_client: OpenAIClient):
-        self.openai_client = openai_client
+    def __init__(self, embedder: Embedder):
+        self.embedder = embedder
 
     def get_top_chunks(
-        self, index: List[Dict[str, Any]], query: str, top_k: int = None
-    ) -> List[Dict[str, Any]]:
-        """Given a query, return the most semantically similar code chunks."""
+        self, snapshot: IndexSnapshot, query: str, top_k: int = 5
+    ) -> list[IndexedChunk]:
+        if top_k < 1:
+            raise ValueError("top-k must be positive.")
+        if not snapshot.index:
+            return []
+
+        query_terms = terms(query)
+        route_query = bool(query_terms & _ROUTE_WORDS)
+        offline = snapshot.embedding.provider == "offline"
+        ranked = []
         try:
-            top_k = top_k or settings.top_k
-            query_embedding = self.openai_client.embed(query)
-
-            # Check query for route-related
-            is_route_query = any(
-                keyword in query.lower() for keyword in ["route", "endpoint", "api"]
-            )
-
-            if is_route_query:
-                route_chunks = [
-                    entry for entry in index if entry.get("type") == "route"
-                ]
-                if route_chunks:
-                    scored = []
-                    for entry in route_chunks:
-                        if not all(key in entry for key in ["content", "embedding"]):
-                            print(f"Error: Invalid index entry: {entry}")
-                            continue
-                        score = self._cosine_similarity(
-                            query_embedding, entry["embedding"]
-                        )
-                        scored.append((score, entry))
-                    scored.sort(key=lambda x: x[0], reverse=True)
-                    return [entry for _, entry in scored[:top_k]]
-
-            scored = []
-            for entry in index:
-                if not all(key in entry for key in ["content", "embedding"]):
-                    print(f"Error: Invalid index entry: {entry}")
+            query_vector = unit_vector(self.embedder.embed(query), snapshot.dimensions)
+            for chunk in snapshot.index:
+                vector = unit_vector(chunk.embedding, snapshot.dimensions)
+                similarity = math.fsum(
+                    a * b for a, b in zip(query_vector, vector, strict=True)
+                )
+                metadata = " ".join(
+                    [
+                        chunk.file,
+                        chunk.symbol,
+                        *(f"{route.method} {route.path}" for route in chunk.routes),
+                    ]
+                )
+                identifier_hits = query_terms & terms(metadata)
+                source_hits = query_terms & terms(chunk.content)
+                route_boost = 0.15 if route_query and chunk.routes else 0
+                lexical = (0.6 * len(identifier_hits) + 0.25 * len(source_hits)) / max(
+                    len(query_terms), 1
+                )
+                if not (identifier_hits or source_hits or route_boost) and (
+                    offline or similarity <= 0
+                ):
                     continue
-                score = self._cosine_similarity(query_embedding, entry.get("embedding"))
-                scored.append((score, entry))
+                ranked.append((similarity + lexical + route_boost, chunk))
+        except VectorError as error:
+            raise ProviderError(
+                f"Cannot rank embeddings: {error} Check the model and rebuild if it changed."
+            ) from None
 
-            scored.sort(key=lambda x: x[0], reverse=True)
-            return [entry for _, entry in scored[:top_k]]
-        except Exception as e:
-            raise Exception(f"Error: Retrieve Chunks: Failed: {e}")
-
-    def _cosine_similarity(self, vec1: List[float], vec2: List[float]) -> float:
-        """Compute cosine similarity between two vectors."""
-        try:
-            v1 = np.array(vec1)
-            v2 = np.array(vec2)
-            return float(np.dot(v1, v2) / (np.linalg.norm(v1) * np.linalg.norm(v2)))
-        except Exception as e:
-            raise Exception(f"Error: Cosine Similarity: Failed: {e}")
+        ranked.sort(
+            key=lambda item: (-item[0], item[1].file, item[1].start_line, item[1].id)
+        )
+        selected = []
+        seen_content: set[str] = set()
+        for _, chunk in ranked:
+            if chunk.content in seen_content:
+                continue
+            selected.append(chunk)
+            seen_content.add(chunk.content)
+            if len(selected) == top_k:
+                break
+        return selected

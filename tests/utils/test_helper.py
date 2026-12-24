@@ -1,78 +1,61 @@
 import pytest
 
-from src.utils import helper
+from src.repositories.file_repository import FileRepository
+from src.repositories.python_chunks import chunk_text
 
 
-# Fixtures
-@pytest.fixture(autouse=True)
-def mock_settings(monkeypatch):
-    """Automatically mock settings for all tests in this file."""
-
-    class DummySettings:
-        max_chunk_size = 50
-
-    monkeypatch.setattr(helper, "settings", DummySettings)
-    yield
-
-
-# list_python_files
 def test_list_python_files_finds_py_files(tmp_path):
-    # Create a fake directory structure
     file1 = tmp_path / "a.py"
     file2 = tmp_path / "nested" / "b.py"
-    file2.parent.mkdir(exist_ok=True)
-
-    file1.write_text("print('a')")
-    file2.write_text("print('b')")
-
-    result = helper.list_python_files(str(tmp_path))
-    assert str(file1) in result
-    assert str(file2) in result
-    assert all(f.endswith(".py") for f in result)
+    file2.parent.mkdir()
+    file1.touch()
+    file2.touch()
+    (tmp_path / "notes.txt").touch()
+    assert list(FileRepository().list_python_files(tmp_path)) == [file1, file2]
 
 
 def test_list_python_files_invalid_directory():
-    with pytest.raises(FileNotFoundError):
-        helper.list_python_files("non_existent_dir")
+    with pytest.raises(FileNotFoundError, match="Project directory does not exist"):
+        list(FileRepository().list_python_files("non_existent_dir"))
 
 
-# read_file_safe
 def test_read_file_safe_reads_content(tmp_path):
-    file = tmp_path / "test.py"
+    path = tmp_path / "example.py"
     content = "print('hello world')"
-    file.write_text(content)
-
-    result = helper.read_file_safe(str(file))
-    assert result == content
+    path.write_text(content)
+    assert FileRepository()._read(path, path.name) == content
 
 
-def test_read_file_safe_handles_missing_file(capsys):
-    result = helper.read_file_safe("does_not_exist.py")
-    captured = capsys.readouterr()
+def test_read_file_safe_handles_missing_file():
+    from pathlib import Path
 
-    assert result == ""
-    assert "Error: Reading: File:" in captured.out
+    assert (
+        FileRepository()._read(Path("does_not_exist.py"), "does_not_exist.py") is None
+    )
 
 
-# chunk_text
 def test_chunk_text_splits_correctly():
-    text = "a" * 120  # 120 characters
-    chunks = helper.chunk_text(text, max_length=50)
-
-    # Split into chunks with overlap
-    assert len(chunks) >= 3
-    assert all(isinstance(c, str) for c in chunks)
+    text = "a" * 120
+    chunks = list(chunk_text(text, max_length=50))
+    assert [len(part) for _, _, part in chunks] == [50, 50, 20]
+    assert [(start, end) for start, end, _ in chunks] == [(1, 1)] * 3
+    assert "".join(part for _, _, part in chunks) == text
 
 
 def test_chunk_text_ignores_empty_chunks():
-    text = " " * 50
-    chunks = helper.chunk_text(text, max_length=20)
-    assert chunks == []
+    assert list(chunk_text(" " * 50, max_length=20)) == []
 
 
-def test_chunk_text_uses_default_from_settings():
-    text = "x" * 120
-    chunks = helper.chunk_text(text)
+def test_chunk_text_uses_default_limit():
+    chunks = list(chunk_text("x" * 1200))
+    assert [len(part) for _, _, part in chunks] == [500, 500, 200]
 
-    assert len(chunks) > 0
-    assert all(len(c) <= 50 for c in chunks)
+
+def test_chunk_text_tracks_whole_lines_and_long_line_pieces():
+    assert list(chunk_text("hi\nhello world\nyo\n", max_length=4)) == [
+        (1, 1, "hi\n"),
+        (2, 2, "hell"),
+        (2, 2, "o wo"),
+        (2, 2, "rld\n"),
+        (3, 3, "yo\n"),
+    ]

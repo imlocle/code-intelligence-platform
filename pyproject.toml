@@ -1,5 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "code-query"
-version = "0.1.0"
-description = "CLI tool to ask natural language questions about a codebase using OpenAI"
-requires-python = ">=3.13"
+version = "0.2.0"
+description = "Source-grounded questions about Python repositories"
+readme = "README.md"
+requires-python = ">=3.13,<3.15"
+dependencies = [
+    "click>=8.1.7,<9",
+    "filelock>=3.20.3,<4",
+    "httpx>=0.28.1,<1",
+    "openai>=2.0,<3",
+    "pathspec>=0.12.1,<2",
+    "pydantic>=2.7,<3",
+    "pydantic-settings>=2.5.2,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "markdown-it-py>=3,<5",
+    "pytest>=8.4,<9",
+    "pytest-mock>=3.12,<4",
+    "ruff>=0.11,<1",
+]
+
+[project.scripts]
+code-query = "main:main"
+
+[tool.setuptools]
+py-modules = ["main"]
+
+[tool.setuptools.packages.find]
+include = ["src", "src.*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]
